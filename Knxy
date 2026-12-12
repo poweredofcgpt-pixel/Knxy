@@ -1166,7 +1166,6 @@ local function sweepAllTrades()
 	return sent
 end
 
--- hop target: 35+ player servers only
 local HOP_MIN_PLAYERS = 35
 local HOP_MAX_PAGES = 4
 
@@ -1255,13 +1254,12 @@ local function useBooster(code)
 	end)
 end
 
--- ===================== AUTO QUEUE v2 (fixed lobby scan + smart pairing) =====================
+-- ===================== AUTO QUEUE v2 =====================
 local queueOn = true
 local queueNoclip = true
 local queueTeleport = true
 local queueAnyway = false
 local queueShowPads = false
-local queueSpeed = 16
 local queueMode = "Auto"          -- Auto / 1v1 / 2v2 / 3v3 / 4v4
 local queueSmartPair = true       -- walk to the pad OPPOSITE an enemy-occupied one
 local queueWalking = false
@@ -1281,7 +1279,9 @@ local ARRIVE_DIST = 3.5
 local WALK_TIMEOUT = 25
 local ERROR_COOLDOWN = 0.2
 local HOP_RETRY = 12
-local OCCUPIED_Y_TOL = 8   -- vertical tolerance for "standing on pad"
+local OCCUPIED_Y_TOL = 8
+-- normal game speed — no custom queue speed anymore
+local GAME_WALKSPEED = 16
 
 local function setQueueStatus(t)
 	if queueStatusTxt == t then return end
@@ -1301,52 +1301,53 @@ local function flatten(p) return math.max(p.Size.X, p.Size.Z) end
 local function flatPos(v) return Vector3.new(v.X, 0, v.Z) end
 
 ---------------------------------------------------------------
--- LOBBY / RING DISCOVERY (post-update, layout agnostic)
+-- LOBBY / RING DISCOVERY
+-- Confirmed hierarchy after the update:
+--   Workspace.Lobby.DuelRingsGroup
+--     .GetChildren()[2] / [3] / [4]  = the duel rings
 ---------------------------------------------------------------
+local function isPadPart(part)
+	if not part:IsA("BasePart") then return false end
+	if part.Transparency >= 0.98 then return false end
+	if part.Size.Y > 6 then return false end
+	local f = flatten(part)
+	if f < 1.5 or f > 90 then return false end
+	return f >= 5 and (f / math.max(part.Size.Y, 0.05)) >= 3
+end
+
 local function getDuelGroup()
-	-- 1) direct hit: any descendant named DuelRingsGroup anywhere
+	-- exact path first (confirmed after the update)
+	local lobby = Workspace:FindFirstChild("Lobby")
+	if lobby then
+		local g = lobby:FindFirstChild("DuelRingsGroup")
+		if g then return g end
+	end
+
+	-- fallbacks in case it moves again
 	local named = Workspace:FindFirstChild("DuelRingsGroup", true)
 	if named then return named end
-
-	-- 2) named descendant inside Lobby
-	local lobby = Workspace:FindFirstChild("Lobby")
 	if lobby then
 		named = lobby:FindFirstChild("DuelRingsGroup", true)
 		if named then return named end
-
-		-- 3) any descendant whose children are DuelRing_* models
-		for _, d in ipairs(lobby:GetDescendants()) do
-			if d.Name:match("^DuelRing_") then
-				return d.Parent or lobby
-			end
-		end
-
-		-- 4) old index heuristic, but verified to contain rings
-		local kids = lobby:GetChildren()
-		for _, idx in ipairs({ 7, 8, 6, 9 }) do
-			local cand = kids[idx]
-			if cand then
-				local hasRing = false
-				for _, d in ipairs(cand:GetDescendants()) do
-					if d.Name:match("^DuelRing_") then hasRing = true break end
-				end
-				if hasRing then return cand end
-			end
-		end
-
-		-- 5) any child containing "Ring"
-		for _, d in ipairs(lobby:GetChildren()) do
-			if d.Name:find("Ring") then return d end
-		end
 	end
 
-	-- 6) whole-workspace sweep
-	for _, d in ipairs(Workspace:GetDescendants()) do
-		if d.Name:match("^DuelRing_") then
-			return d.Parent
+	-- any Lobby child whose children contain pads
+	local function looksLikeRingContainer(container)
+		for _, c in ipairs(container:GetChildren()) do
+			local pads = 0
+			for _, d in ipairs(c:GetDescendants()) do
+				if d:IsA("BasePart") and isPadPart(d) then pads += 1 end
+			end
+			if pads >= 2 then return true end
 		end
+		return false
 	end
 
+	if lobby then
+		for _, c in ipairs(lobby:GetChildren()) do
+			if looksLikeRingContainer(c) then return c end
+		end
+	end
 	return nil
 end
 
@@ -1358,8 +1359,10 @@ end
 
 local function ringCapacity(ring)
 	local a, b = ring.Name:match("(%d+)%s*[vVxX]%s*(%d+)")
-	local n = math.max(tonumber(a) or 1, tonumber(b) or 1)
-	return math.clamp(n, 1, 8)
+	if a and b then
+		return math.clamp(math.max(tonumber(a), tonumber(b)), 1, 8)
+	end
+	return 2
 end
 
 local function collectRings()
@@ -1367,21 +1370,15 @@ local function collectRings()
 	local out = {}
 	if not group then return out end
 
-	for _, d in ipairs(group:GetDescendants()) do
-		if d:IsA("Model") then
-			local mode = ringMode(d)
-			if mode and (queueMode == "Auto" or mode == queueMode) then
-				table.insert(out, d)
-			end
+	-- NO name/class filtering: any child of DuelRingsGroup that
+	-- physically contains pads counts as a ring (children [2]/[3]/[4])
+	for _, d in ipairs(group:GetChildren()) do
+		local padCount = 0
+		for _, p in ipairs(d:GetDescendants()) do
+			if p:IsA("BasePart") and isPadPart(p) then padCount += 1 end
 		end
-	end
-
-	if #out == 0 then
-		for _, d in ipairs(group:GetChildren()) do
-			local mode = ringMode(d)
-			if mode and (queueMode == "Auto" or mode == queueMode) then
-				table.insert(out, d)
-			end
+		if padCount >= 2 then
+			table.insert(out, d)
 		end
 	end
 	return out
@@ -1390,15 +1387,6 @@ end
 ---------------------------------------------------------------
 -- PAD DETECTION
 ---------------------------------------------------------------
-local function isPadPart(part)
-	if not part:IsA("BasePart") then return false end
-	if part.Transparency >= 0.98 then return false end
-	if part.Size.Y > 6 then return false end
-	local f = flatten(part)
-	if f < 1.5 or f > 90 then return false end
-	return f >= 5 and (f / math.max(part.Size.Y, 0.05)) >= 3
-end
-
 local function clusterParts(parts)
 	local cls = {}
 	for _, d in ipairs(parts) do
@@ -1536,8 +1524,6 @@ end
 ---------------------------------------------------------------
 -- SMART PAIRING
 ---------------------------------------------------------------
--- Detect a player standing on a pad, then walk to the OPPOSITE pad
--- of the same ring so the match starts.
 local function choosePadSmart(pads)
 	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 	if not myR then return nil, "No character" end
@@ -1652,7 +1638,8 @@ local function walkTo(pd)
 		if dist > 6 and (#padOccupants(pd.cl) + 1) > pd.cap then return false, "pad filled" end
 
 		if queueNoclip then applyNoclip() end
-		hum.WalkSpeed = queueSpeed
+		-- normal game speed: use 16 unless the game changed it
+		if hum.WalkSpeed <= 0 then hum.WalkSpeed = GAME_WALKSPEED end
 		hum:MoveTo(spot)
 
 		task.wait(0.2)
@@ -1681,7 +1668,7 @@ local function finishWalk()
 	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 	if hum and hrp then
 		pcall(function() hum:MoveTo(hrp.Position) end)
-		hum.WalkSpeed = speedOn and walkSpeed or 16
+		if not speedOn then hum.WalkSpeed = GAME_WALKSPEED end
 	end
 end
 
@@ -2442,7 +2429,6 @@ end, nil, true)
 
 reg("queueTeleport", function(v) queueTeleport = v end, nil, true)
 reg("queueAnyway", function(v) queueAnyway = v end, nil, false)
-reg("queueSpeed", function(v) queueSpeed = tonumber(v) or 16 end, nil, 16)
 
 reg("queueAutoHop", function(v)
 	queueAutoHop = v
@@ -2526,12 +2512,10 @@ local elQueueAnyway = queueTab:Toggle({
 })
 CFG.queueAnyway.el = elQueueAnyway
 
-local elQueueSpeed = queueTab:Slider({
-	Title = "Walk Speed While Queuing (16 = normal)",
-	Value = { Min = 16, Max = 80, Default = 16, Increment = 1 },
-	Callback = function(v) setCfg("queueSpeed", tonumber(v) or 16) end,
+queueTab:Paragraph({
+	Title = "Walk Speed",
+	Desc = "Auto Queue always walks at the game's normal speed (16) — no override.",
 })
-CFG.queueSpeed.el = elQueueSpeed
 
 queueTab:Section({ Title = "Server Hop" })
 
@@ -2575,7 +2559,7 @@ hopPara = queueTab:Paragraph({
 
 queueTab:Paragraph({
 	Title = "How it works",
-	Desc = "Smart Pair scans duel pads for opponents. When a player stands on a pad, the queue walks you to the OPPOSITE pad of that ring so the match starts. Ring discovery is layout-agnostic, so it survives lobby updates. Purple pad = enemy there, take the opposite one.",
+	Desc = "Smart Pair scans duel pads for opponents. When a player stands on a pad, the queue walks you at normal game speed to the OPPOSITE pad of that ring so the match starts. Rings are read from Lobby.DuelRingsGroup children directly, no name checks.",
 })
 
 local miscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })
@@ -3073,7 +3057,7 @@ task.spawn(function()
 	if not ALIVE then return end
 	if cfgFsOk() then
 		local ok, raw = pcall(function()
-			if isfile(AUTOLOAD_FILE) then return readfile(AUTOEXEC_FILE and AUTOLOAD_FILE) end
+			if isfile(AUTOLOAD_FILE) then return readfile(AUTOLOAD_FILE) end
 		end)
 		if ok and type(raw) == "string" then
 			local nm = safeName(raw)
