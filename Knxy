@@ -1254,14 +1254,13 @@ local function useBooster(code)
 	end)
 end
 
--- ===================== AUTO QUEUE v2 =====================
+-- ===================== AUTO QUEUE =====================
 local queueOn = true
 local queueNoclip = true
 local queueTeleport = true
 local queueAnyway = false
 local queueShowPads = false
-local queueMode = "Auto"          -- Auto / 1v1 / 2v2 / 3v3 / 4v4
-local queueSmartPair = true       -- walk to the pad OPPOSITE an enemy-occupied one
+local queueMode = "1v1"          -- concrete mode always, no "Auto"
 local queueWalking = false
 local queueWaiting = false
 local queueAnchorKey = nil
@@ -1275,12 +1274,12 @@ local queueHopping = false
 local hopPara = nil
 
 local CLUSTER_JOIN = 14
-local ARRIVE_DIST = 3.5
+local ARRIVE_DIST = 4
 local WALK_TIMEOUT = 25
 local ERROR_COOLDOWN = 0.2
 local HOP_RETRY = 12
 local OCCUPIED_Y_TOL = 8
--- normal game speed — no custom queue speed anymore
+-- normal game speed — no queue speed control
 local GAME_WALKSPEED = 16
 
 local function setQueueStatus(t)
@@ -1522,142 +1521,168 @@ local function scanPads()
 end
 
 ---------------------------------------------------------------
--- SMART PAIRING
+-- PAD CHOICE — always the selected ring mode, no "Auto", no smart-pair toggle
 ---------------------------------------------------------------
-local function choosePadSmart(pads)
-	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-	if not myR then return nil, "No character" end
-	local myFlat = flatPos(myR.Position)
-
-	-- 1) already on a pad whose opposite side has an enemy — hold position
-	for _, pd in ipairs(pads) do
-		if pd.selfOn and not pd.full then
-			for _, other in ipairs(pads) do
-				if other ~= pd and other.ring == pd.ring and other.occupants > 0 then
-					return pd, "Opponent detected — waiting on pad (" .. pd.mode .. ")"
-				end
-			end
-		end
-	end
-
-	-- 2) enemy-occupied pad exists → walk to its free opposite pad (closest first)
-	local best, bestScore
-	for _, pd in ipairs(pads) do
-		if pd.occupants > 0 and not pd.selfOn then
-			for _, other in ipairs(pads) do
-				if other ~= pd and other.ring == pd.ring and not other.full and not other.selfOn then
-					local d = (other.cl.flatPos - myFlat).Magnitude
-					if not bestScore or d < bestScore then
-						best, bestScore = other, d
-					end
-				end
-			end
-		end
-	end
-	if best then
-		return best, "Enemy on " .. best.mode .. " pad — walking to opposite pad"
-	end
-
-	-- 3) fallback: own pad / free pads
-	local mine
-	for _, pd in ipairs(pads) do
-		if pd.selfOn then mine = pd break end
-	end
-	if mine and not mine.full then
-		return mine, "On pad — waiting for opponent"
-	end
-
-	local bestFree, bestFreeScore
-	for _, pd in ipairs(pads) do
-		if not pd.selfOn and not pd.full then
-			if queueMode ~= "Auto" or queueAnyway or pd.occupants > 0 then
-				local d = (pd.cl.flatPos - myFlat).Magnitude
-				if not bestFreeScore or d < bestFreeScore then
-					bestFree, bestFreeScore = pd, d
-				end
-			end
-		end
-	end
-	if bestFree then return bestFree, "Walking to pad (" .. bestFree.mode .. ")" end
-
-	if mine then return mine, "On pad — waiting" end
-	return nil, "No pads / no opponents detected"
-end
-
 local function choosePad()
 	if not getDuelGroup() then return nil, "Duel rings not found (lobby changed?)" end
+
 	local pads = scanPads()
-	if #pads == 0 then return nil, "No pads detected (" .. queueMode .. ")" end
-	if queueMode == "Auto" and queueSmartPair then
-		return choosePadSmart(pads)
+	-- only pads belonging to the ring whose mode matches the selection
+	local wanted = {}
+	for _, pd in ipairs(pads) do
+		if pd.mode == queueMode then
+			table.insert(wanted, pd)
+		end
 	end
+	if #wanted == 0 then
+		return nil, "No " .. queueMode .. " ring found"
+	end
+
 	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 	if not myR then return nil, "No character" end
 	local myFlat = flatPos(myR.Position)
-	local forced = queueMode ~= "Auto"
-	local mine
-	for _, pd in ipairs(pads) do if pd.selfOn then mine = pd break end end
-	if mine and not mine.full then
-		if forced then return mine, "On pad — waiting for match (" .. mine.mode .. ")" end
-		if mine.occupants > 0 then return mine, "On pad — waiting for match" end
-		return mine, "On pad — waiting for partner"
+
+	-- already standing on one of our ring's pads -> stay
+	for _, pd in ipairs(wanted) do
+		if pd.selfOn and not pd.full then
+			return pd, "On " .. queueMode .. " pad — waiting for opponent"
+		end
 	end
+
+	-- prefer a pad whose ring already has an opponent (opposite pad = us), closest first
 	local best, bestScore
-	for _, pd in ipairs(pads) do
+	for _, pd in ipairs(wanted) do
 		if not pd.selfOn and not pd.full then
-			local paired = pd.occupants > 0
-			if forced or paired or queueAnyway then
-				local d = (pd.cl.flatPos - myFlat).Magnitude
-				local score = d
-				if not forced and not paired then score += 500 end
-				if not bestScore or score < bestScore then best, bestScore = pd, score end
+			local d = (pd.cl.flatPos - myFlat).Magnitude
+			local score = d
+			if pd.occupants > 0 then score -= 400 end
+			if not bestScore or score < bestScore then
+				best, bestScore = pd, score
 			end
 		end
 	end
-	if best then return best, mine and ("Pad full — switching (" .. best.mode .. ")") or ("Walking to pad (" .. best.mode .. ")") end
-	if mine then return mine, "On pad — waiting" end
-	return nil, "No free pad"
+
+	if best then
+		if best.occupants > 0 then
+			return best, "Opponent on " .. queueMode .. " ring — walking to opposite pad"
+		end
+		return best, "Walking to " .. queueMode .. " pad"
+	end
+
+	-- all pads in our ring full: if we're on any pad at all, hold it
+	for _, pd in ipairs(pads) do
+		if pd.selfOn then return pd, "Pad full — holding position" end
+	end
+	return nil, queueMode .. " pads all occupied"
 end
 
-local function walkTo(pd)
-	local spot = Vector3.new(pd.cl.flatPos.X, pd.cl.top + 1, pd.cl.flatPos.Z)
-	local started, lastPos, lastMove = os.clock(), nil, os.clock()
+---------------------------------------------------------------
+-- PAD-CENTER WALK + HOLD (stops you sliding off the pad)
+---------------------------------------------------------------
+local function padCenter(part)
+	-- exact world-space center of the pad, standing ON TOP of its surface
+	local cf = part.CFrame
+	local size = part.Size
+	return (cf * CFrame.new(0, size.Y / 2 + 3.5, 0)).Position
+end
 
-	while ALIVE and queueOn do
+local function walkTo(targetPos, timeout)
+	timeout = timeout or 12
+	local char = plr.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not (hum and hrp) or hum.Health <= 0 then return false end
+
+	-- normal game speed (16) — only force it if the game somehow zeroed it
+	if hum.WalkSpeed <= 0 then hum.WalkSpeed = GAME_WALKSPEED end
+
+	local startTime = os.clock()
+	local stuckStart = nil
+	local lastPos = hrp.Position
+
+	while ALIVE and queueOn and queueWalking and os.clock() - startTime < timeout do
 		if matchLive() then return false, "matched" end
-		if os.clock() - started > WALK_TIMEOUT then return false, "timeout" end
+		if not char.Parent or hum.Health <= 0 then return false end
+		hum:MoveTo(targetPos)
 
-		local char = plr.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		local hrp = char and char:FindFirstChild("HumanoidRootPart")
-		if not (hum and hrp and hum.Health > 0) then return false, "no character" end
-
-		local dist = (flatPos(hrp.Position) - pd.cl.flatPos).Magnitude
-		if dist <= ARRIVE_DIST then return true, "arrived" end
-
-		if dist > 6 and (#padOccupants(pd.cl) + 1) > pd.cap then return false, "pad filled" end
+		-- arrived? do one final precision nudge to dead center
+		if (hrp.Position - targetPos).Magnitude <= ARRIVE_DIST then
+			hum:MoveTo(targetPos)
+			task.wait(0.25)
+			return true
+		end
 
 		if queueNoclip then applyNoclip() end
-		-- normal game speed: use 16 unless the game changed it
-		if hum.WalkSpeed <= 0 then hum.WalkSpeed = GAME_WALKSPEED end
-		hum:MoveTo(spot)
-
-		task.wait(0.2)
+		task.wait(0.1)
 
 		hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-		if not hrp then return false, "died" end
+		if not hrp then return false end
 
-		local cur = flatPos(hrp.Position)
-		if not lastPos or (cur - lastPos).Magnitude > 0.5 then
-			lastPos = cur
-			lastMove = os.clock()
-		elseif queueTeleport and os.clock() - lastMove >= 1.2 and dist > 6 then
-			hrp.CFrame = CFrame.new(spot + Vector3.new(0, 4, 0))
-			lastMove = os.clock()
-			task.wait(0.4)
+		-- stuck detection -> glide/teleport fallback
+		if (hrp.Position - lastPos).Magnitude < 0.4 then
+			stuckStart = stuckStart or os.clock()
+			if os.clock() - stuckStart > 1.4 then
+				if queueTeleport then
+					pcall(function()
+						hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 3, 0))
+					end)
+					return true
+				end
+				pcall(function()
+					hrp.CFrame = hrp.CFrame + (targetPos - hrp.Position).Unit * 1.5
+				end)
+				stuckStart = os.clock()
+			end
+		else
+			stuckStart = nil
 		end
+		lastPos = hrp.Position
 	end
-	return false, "stopped"
+
+	return (hrp.Position - targetPos).Magnitude <= 5
+end
+
+-- holds you ON the pad center until the match starts (or you toggle off)
+local function holdOnPad(pad, maxHold)
+	maxHold = maxHold or 30
+	local char = plr.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not (hum and hrp) then return end
+
+	local c = padCenter(pad)
+	local t0 = os.clock()
+
+	while ALIVE and queueOn and os.clock() - t0 < maxHold do
+		if not char.Parent or hum.Health <= 0 then return end
+		-- match started? then release
+		local m = plr:GetAttribute("Match")
+		if m and m ~= false and m ~= "" then
+			setQueueStatus("Match started!")
+			return
+		end
+
+		-- stop all movement input so we don't walk off
+		pcall(function()
+			hum:MoveTo(hrp.Position)
+			hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, 0)
+		end)
+
+		-- drift correction: pull back to exact center if we slid
+		local flatDist = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z)
+			- Vector3.new(c.X, 0, c.Z)).Magnitude
+		if flatDist > 1.2 then
+			if queueTeleport then
+				pcall(function()
+					hrp.CFrame = CFrame.new(c + Vector3.new(0, 3, 0))
+				end)
+			else
+				pcall(function() hum:MoveTo(c) end)
+			end
+		end
+
+		task.wait(0.15)
+	end
 end
 
 local function finishWalk()
@@ -1685,9 +1710,14 @@ local function runOnce()
 	setQueueStatus(msg or "Idle")
 	if not target then return end
 
+	-- already on the chosen pad: lock to center until match starts
 	if target.selfOn then
-		queueWaiting = true
-		finishWalk()
+		queueWalking = false
+		queueAnchorKey = target.cl.key
+		setQueueStatus("Holding " .. queueMode .. " pad center…")
+		task.spawn(function()
+			pcall(holdOnPad, target.cl.anchor, 60)
+		end)
 		return
 	end
 
@@ -1695,14 +1725,18 @@ local function runOnce()
 
 	queueWalking = true
 	queueAnchorKey = target.cl.key
-	local arrived = walkTo(target)
+	local arrived = walkTo(padCenter(target.cl.anchor), 15)
 	finishWalk()
 
 	if not queueOn then
 		setQueueStatus("Stopped")
 	elseif arrived then
+		setQueueStatus("On pad — holding position…")
+		task.spawn(function()
+			pcall(holdOnPad, target.cl.anchor, 60)
+		end)
 		queueWaiting = true
-		setQueueStatus("On pad — waiting for opponent")
+		setQueueStatus("On " .. queueMode .. " pad — waiting for opponent")
 	else
 		setQueueStatus("Retrying…")
 	end
@@ -1746,14 +1780,18 @@ local function markPads()
 				padMarks[anchor] = ad
 			end
 			ad.Size = Vector3.new(pd.cl.half * 2, 5, pd.cl.half * 2)
-			if pd.occupants > 0 and not pd.selfOn then
-				ad.Color3 = Color3.fromRGB(170, 90, 255)   -- enemy here: take the opposite pad
-			elseif pd.full then
-				ad.Color3 = Color3.fromRGB(255, 90, 90)
-			elseif pd.occupied then
-				ad.Color3 = Color3.fromRGB(255, 210, 90)
+			if pd.mode == queueMode then
+				if pd.occupants > 0 and not pd.selfOn then
+					ad.Color3 = Color3.fromRGB(170, 90, 255)  -- opponent here: take opposite pad
+				elseif pd.full then
+					ad.Color3 = Color3.fromRGB(255, 90, 90)
+				elseif pd.occupied then
+					ad.Color3 = Color3.fromRGB(255, 210, 90)
+				else
+					ad.Color3 = Color3.fromRGB(90, 255, 130)
+				end
 			else
-				ad.Color3 = Color3.fromRGB(90, 255, 130)
+				ad.Color3 = Color3.fromRGB(120, 120, 120)  -- not the selected ring
 			end
 		end
 	end
@@ -2410,17 +2448,11 @@ reg("queueOn", function(v)
 	end
 end, nil, true)
 
-reg("queueSmartPair", function(v)
-	queueSmartPair = v
-	queueAnchorKey = nil
-	task.spawn(function() pcall(runOnce) end)
-end, nil, true)
-
 reg("queueMode", function(v)
 	queueMode = v
 	queueAnchorKey = nil
 	task.spawn(function() pcall(runOnce) end)
-end, nil, "Auto")
+end, nil, "1v1")
 
 reg("queueNoclip", function(v)
 	queueNoclip = v
@@ -2478,18 +2510,11 @@ queueTab:Section({ Title = "Options" })
 
 local elQueueMode = queueTab:Dropdown({
 	Title = "Ring Mode",
-	Value = "Auto",
-	Values = { "Auto", "1v1", "2v2", "3v3", "4v4" },
+	Value = "1v1",
+	Values = { "1v1", "2v2", "3v3", "4v4" },
 	Callback = function(v) setCfg("queueMode", v) end,
 })
 CFG.queueMode.el = elQueueMode
-
-local elSmartPair = queueTab:Toggle({
-	Title = "Smart Pair (walk to opposite pad)",
-	Value = true,
-	Callback = function(v) setCfg("queueSmartPair", v) end,
-})
-CFG.queueSmartPair.el = elSmartPair
 
 local elQueueNoclip = queueTab:Toggle({
 	Title = "Noclip While Walking",
@@ -2506,7 +2531,7 @@ local elQueueTeleport = queueTab:Toggle({
 CFG.queueTeleport.el = elQueueTeleport
 
 local elQueueAnyway = queueTab:Toggle({
-	Title = "Queue If Pads Empty (Auto mode)",
+	Title = "Queue If Pads Empty",
 	Value = false,
 	Callback = function(v) setCfg("queueAnyway", v) end,
 })
@@ -2559,7 +2584,7 @@ hopPara = queueTab:Paragraph({
 
 queueTab:Paragraph({
 	Title = "How it works",
-	Desc = "Smart Pair scans duel pads for opponents. When a player stands on a pad, the queue walks you at normal game speed to the OPPOSITE pad of that ring so the match starts. Rings are read from Lobby.DuelRingsGroup children directly, no name checks.",
+	Desc = "Pick your Ring Mode (1v1/2v2/3v3/4v4). The queue walks you at normal game speed to a pad in that ring — preferring a ring where an opponent is already standing, so you take the opposite pad — then locks you to the pad's exact center until the match starts, so you can't slide off.",
 })
 
 local miscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })
@@ -2944,7 +2969,6 @@ cfgTab:Button({
 	Callback = function()
 		local name = readName()
 		if not name then
-			setCfgStatus()
 			if cfgStatusPara and cfgStatusPara.SetDesc then
 				pcall(function() cfgStatusPara:SetDesc("Enter a valid name first") end)
 			end
