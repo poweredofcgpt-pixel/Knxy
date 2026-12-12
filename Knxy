@@ -1257,20 +1257,20 @@ end
 
 -- ===================== AUTO QUEUE =====================
 local queueOn = true
-local queueMode = "2v2"
+local queueSide = "Left"            -- latest choice wins
+local leftMode = "1v1"              -- default left selection
+local rightMode = "1v1"             -- default right selection
 local queueWalking = false
 local queueWaiting = false
 local queueAnchorKey = nil
 local queueStatusTxt = "Idle"
 local queuePara = nil
-local padMarks = {}
 
 local queueAutoHop = true
 local queueHopTimeout = 20
 local queueHopping = false
 local hopPara = nil
 
-local PAD_KEYWORDS = { "pad", "queue", "plate", "podium", "platform", "circle", "ready", "slot", "spawn" }
 local ARRIVE_DIST = 3.5
 local HOP_RETRY = 12
 
@@ -1288,13 +1288,32 @@ local function setHopText(t)
 	end
 end
 
-local function flatten(p)
-	return math.max(p.Size.X, p.Size.Z)
-end
-
 local function flatPos(v)
 	return Vector3.new(v.X, 0, v.Z)
 end
+
+-- ============================================================
+-- Ring / pad detection (updated map layout)
+--
+-- Confirmed paths:
+--   workspace.Lobby.DuelRingsGroup (group holding all rings)
+--   Left side rings:
+--     DuelRingsGroup:GetChildren()[4]:GetChildren()[5].Pad
+--     DuelRingsGroup:GetChildren()[3]:GetChildren()[5].Pad
+--     DuelRingsGroup:GetChildren()[2].DuelPad.Pad
+--     DuelRingsGroup.DuelRing.DuelPad.Pad
+--   Right side rings (same objects, alternate indexing):
+--     workspace.Lobby:GetChildren()[7]:GetChildren()[3]:GetChildren()[5]:GetChildren()[9]
+--     workspace.Lobby:GetChildren()[7]:GetChildren()[3]:GetChildren()[5].Pad
+--     workspace.Lobby:GetChildren()[7]:GetChildren()[2].DuelPad.Pad
+--     workspace.Lobby:GetChildren()[7].DuelRing.DuelPad.Pad
+--
+-- So: Lobby child [7] == DuelRingsGroup. Rings are children of it.
+-- Pads are BaseParts named "Pad" (parented under "DuelPad" or directly
+-- under the ring). Ring size/mode comes from the ring's name (XvY).
+-- Side (Left/Right) is decided by world X position relative to the
+-- DuelRingsGroup center, so it survives layout reordering.
+-- ============================================================
 
 local function getDuelGroup()
 	local lobby = Workspace:FindFirstChild("Lobby")
@@ -1303,9 +1322,12 @@ local function getDuelGroup()
 	local named = lobby:FindFirstChild("DuelRingsGroup")
 	if named then return named end
 
+	local seventh = lobby:GetChildren()[7]
+	if seventh and seventh.Name == "DuelRingsGroup" then return seventh end
+
 	for _, d in ipairs(lobby:GetChildren()) do
-		for _, e in ipairs(d:GetDescendants()) do
-			if e.Name:match("^DuelRing_") then return d end
+		if d:FindFirstChild("Pad", true) or d:FindFirstChild("DuelPad", true) then
+			return d
 		end
 	end
 	return nil
@@ -1323,145 +1345,59 @@ local function ringCapacity(ring)
 	return math.clamp(n, 1, 8)
 end
 
+local function ringSide(ring, groupCenterX)
+	local pad = ring:FindFirstChild("Pad", true)
+	if not pad then return "Unknown" end
+	if pad.Position.X < groupCenterX then return "Left" end
+	return "Right"
+end
+
 local function collectRings()
 	local group = getDuelGroup()
 	local out = {}
 	if not group then return out end
-	for _, d in ipairs(group:GetDescendants()) do
-		if d.Name:match("^DuelRing_") then
+
+	local groupCenterX = 0
+	local ok, bb = pcall(function() return group:GetBoundingBox() end)
+	if ok and bb then groupCenterX = bb.Position.X end
+
+	local wanted = (queueSide == "Left") and leftMode or rightMode
+
+	for _, d in ipairs(group:GetChildren()) do
+		if d:FindFirstChild("Pad", true) or d:FindFirstChild("DuelPad", true) then
 			local mode = ringMode(d)
-			if mode and (queueMode == "Auto" or mode == queueMode) then
-				table.insert(out, d)
+			local side = ringSide(d, groupCenterX)
+			if side == queueSide and (mode == nil or wanted == "Auto" or mode == wanted) then
+				table.insert(out, { ring = d, mode = mode or "Any", cap = ringCapacity(d) })
 			end
 		end
 	end
 	return out
 end
 
-local function isPadPart(part)
-	if not part:IsA("BasePart") then return false end
-	if part.Transparency >= 0.98 then return false end
-	if part.Size.Y > 6 then return false end
-	local f = flatten(part)
-	if f < 1.5 or f > 90 then return false end
-
-	local n = part.Name:lower()
-	for _, k in ipairs(PAD_KEYWORDS) do
-		if n:find(k) then return true end
-	end
-
-	return f >= 5 and (f / math.max(part.Size.Y, 0.05)) >= 3
-end
-
-local function clusterParts(parts)
-	local cls = {}
-	for _, d in ipairs(parts) do
-		local joined = nil
-		local dFlat = flatPos(d.Position)
-		for _, cl in ipairs(cls) do
-			if (cl.flatPos - dFlat).Magnitude <= 14 then
-				joined = cl
-				break
-			end
-		end
-		if joined then
-			table.insert(joined.parts, d)
-			joined.center = (joined.center * joined.n + d.Position) / (joined.n + 1)
-			joined.flatPos = flatPos(joined.center)
-			joined.n += 1
-		else
-			table.insert(cls, { parts = { d }, center = d.Position, flatPos = dFlat, n = 1 })
-		end
-	end
-	return cls
-end
-
-local function makeCluster(parts)
-	local sum = Vector3.zero
-	local n = 0
-	for _, p in ipairs(parts) do
-		sum += p.Position
-		n += 1
-	end
-	if n == 0 then return nil end
-
-	local cl = { parts = parts, n = n, center = sum / n }
-	cl.flatPos = flatPos(cl.center)
-
-	local half = 2
-	local top = -math.huge
-	for _, p in ipairs(parts) do
-		half = math.max(half, (flatPos(p.Position) - cl.flatPos).Magnitude + flatten(p) / 2)
-		top = math.max(top, p.Position.Y + p.Size.Y / 2)
-	end
-	cl.half = math.clamp(half, 1.5, 40)
-	cl.top = (top == -math.huge) and cl.center.Y or top
-	cl.anchor = cl.parts[1]
-	cl.key = string.format("%d_%d_%d", math.round(cl.flatPos.X), math.round(cl.top), math.round(cl.flatPos.Z))
-	return cl
-end
-
-local function splitCluster(cl)
-	local minX, maxX, minZ, maxZ = math.huge, -math.huge, math.huge, -math.huge
-	for _, p in ipairs(cl.parts) do
-		minX = math.min(minX, p.Position.X); maxX = math.max(maxX, p.Position.X)
-		minZ = math.min(minZ, p.Position.Z); maxZ = math.max(maxZ, p.Position.Z)
-	end
-	local axisX = (maxX - minX) >= (maxZ - minZ)
-	local a, b = {}, {}
-	for _, p in ipairs(cl.parts) do
-		local left
-		if axisX then
-			left = p.Position.X < cl.center.X
-		else
-			left = p.Position.Z < cl.center.Z
-		end
-		if left then table.insert(a, p) else table.insert(b, p) end
-	end
-	return a, b
-end
-
-local function ringPads(ring)
-	local raw = {}
+local function collectPads(ring)
+	local pads = {}
 	for _, d in ipairs(ring:GetDescendants()) do
-		if isPadPart(d) then table.insert(raw, d) end
-	end
-	if #raw == 0 then return {} end
-
-	local good = {}
-	for _, cl in ipairs(clusterParts(raw)) do
-		local c = makeCluster(cl.parts)
-		if c then table.insert(good, c) end
-	end
-	table.sort(good, function(a, b) return a.half > b.half end)
-
-	local out = {}
-	for i = 1, math.min(2, #good) do
-		table.insert(out, good[i])
-	end
-
-	if #out == 1 and out[1].half >= 7 then
-		local a, b = splitCluster(out[1])
-		if #a > 0 and #b > 0 then
-			out = {}
-			local ca, cb = makeCluster(a), makeCluster(b)
-			if ca then table.insert(out, ca) end
-			if cb then table.insert(out, cb) end
+		if d:IsA("BasePart") and d.Name == "Pad" then
+			table.insert(pads, d)
+		elseif d:IsA("BasePart") and d.Parent and d.Parent.Name == "DuelPad" then
+			table.insert(pads, d)
 		end
 	end
-	return out
+	return pads
 end
 
-local function padOccupants(cl)
+local function padOccupants(pad)
 	local out = {}
+	local half = math.max(pad.Size.X, pad.Size.Z) * 0.7 + 1
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p ~= plr then
 			local c = p.Character
 			local h = c and c:FindFirstChildOfClass("Humanoid")
 			local hrp = c and c:FindFirstChild("HumanoidRootPart")
 			if hrp and h and h.Health > 0 and c.Parent == Workspace then
-				local rel = hrp.Position - cl.center
-				if Vector2.new(rel.X, rel.Z).Magnitude <= cl.half * 0.6 and rel.Y >= -4 and rel.Y <= 8 then
+				local rel = hrp.Position - pad.Position
+				if Vector2.new(rel.X, rel.Z).Magnitude <= half and math.abs(rel.Y) <= 8 then
 					table.insert(out, p)
 				end
 			end
@@ -1477,16 +1413,19 @@ local function scanPads()
 
 	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 
-	for _, ring in ipairs(rings) do
-		local cap = ringCapacity(ring)
-		local mode = ringMode(ring) or "?"
+	for _, entry in ipairs(rings) do
+		local ring = entry.ring
+		local cap = entry.cap
+		local mode = entry.mode
 
-		for _, cl in ipairs(ringPads(ring)) do
-			local occ = padOccupants(cl)
+		for _, pad in ipairs(collectPads(ring)) do
+			local occ = padOccupants(pad)
+
 			local selfOn = false
 			if myR then
-				local rel = myR.Position - cl.center
-				selfOn = Vector2.new(rel.X, rel.Z).Magnitude <= cl.half + 3 and rel.Y >= -6 and rel.Y <= 12
+				local half = math.max(pad.Size.X, pad.Size.Z) * 0.7 + 1
+				local rel = myR.Position - pad.Position
+				selfOn = Vector2.new(rel.X, rel.Z).Magnitude <= half + 1 and math.abs(rel.Y) <= 10
 			end
 
 			local count = #occ + (selfOn and 1 or 0)
@@ -1494,7 +1433,7 @@ local function scanPads()
 			table.insert(out, {
 				ring = ring,
 				mode = mode,
-				cl = cl,
+				pad = pad,
 				cap = cap,
 				occupants = #occ,
 				count = count,
@@ -1502,39 +1441,31 @@ local function scanPads()
 				full = count >= cap,
 				selfOn = selfOn,
 				by = occ[1],
+				key = tostring(math.round(pad.Position.X)) .. "_" .. tostring(math.round(pad.Position.Z)),
 			})
 		end
 	end
 
 	local myFlat = myR and flatPos(myR.Position) or Vector3.zero
 	table.sort(out, function(a, b)
-		return (a.cl.flatPos - myFlat).Magnitude < (b.cl.flatPos - myFlat).Magnitude
+		return (flatPos(a.pad.Position) - myFlat).Magnitude < (flatPos(b.pad.Position) - myFlat).Magnitude
 	end)
 	return out
-end
-
-local function partnerHasPlayers(pads, pad)
-	for _, o in ipairs(pads) do
-		if o ~= pad and o.ring == pad.ring and o.occupants > 0 then
-			return true
-		end
-	end
-	return false
 end
 
 local function choosePad()
 	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 	if not myR then return nil, "No character" end
-	local myFlat = flatPos(myR.Position)
 
-	if not getDuelGroup() then return nil, "DuelRingsGroup not found" end
+	local group = getDuelGroup()
+	if not group then return nil, "Not detected — DuelRingsGroup missing" end
 
+	local wanted = (queueSide == "Left") and leftMode or rightMode
 	local pads = scanPads()
-	if #pads == 0 then
-		return nil, "No pads detected (" .. queueMode .. ")"
-	end
 
-	local forced = queueMode ~= "Auto"
+	if #pads == 0 then
+		return nil, "Not detected — no " .. queueSide .. " ring (" .. wanted .. ") pads found"
+	end
 
 	local mine = nil
 	for _, pd in ipairs(pads) do
@@ -1544,22 +1475,23 @@ local function choosePad()
 		end
 	end
 
-	if mine and not mine.full then
-		if forced then
-			return mine, "On pad — waiting for match (" .. mine.mode .. ")"
+	if mine then
+		if not mine.full then
+			return mine, "On " .. queueSide .. " pad — waiting for match (" .. mine.mode .. ")"
 		end
-		if mine.occupants > 0 or partnerHasPlayers(pads, mine) then
-			return mine, "On pad — waiting for match"
+		for _, pd in ipairs(pads) do
+			if not pd.selfOn and not pd.full then
+				return pd, "Pad full — switching (" .. pd.mode .. ")"
+			end
 		end
-		return mine, "On pad — waiting for partner"
+		return nil, "All " .. queueSide .. " pads full"
 	end
 
 	local best, bestScore = nil, math.huge
 	for _, pd in ipairs(pads) do
-		if not pd.selfOn and not pd.full then
-			local paired = pd.occupants > 0 or partnerHasPlayers(pads, pd)
-			local d = (pd.cl.flatPos - myFlat).Magnitude
-			local score = d - (paired and 500 or 0)
+		if not pd.full then
+			local d = (flatPos(pd.pad.Position) - flatPos(myR.Position)).Magnitude
+			local score = d - (pd.occupants > 0 and 500 or 0)
 			if score < bestScore then
 				best, bestScore = pd, score
 			end
@@ -1567,39 +1499,34 @@ local function choosePad()
 	end
 
 	if best then
-		if mine then
-			return best, "Pad full — switching (" .. best.mode .. ")"
-		end
-		return best, "Teleporting to pad (" .. best.mode .. ")"
+		return best, "Teleporting to " .. queueSide .. " pad (" .. best.mode .. ")"
 	end
 
-	if mine then return mine, "On pad — waiting" end
-	return nil, "No free pad"
+	return nil, "No free " .. queueSide .. " pad"
 end
 
-local function walkTo(pd)
-	local spot = Vector3.new(pd.cl.flatPos.X, pd.cl.top + 4, pd.cl.flatPos.Z)
+local function teleportTo(pd)
+	local pad = pd.pad
+	local spot = pad.Position + Vector3.new(0, pad.Size.Y / 2 + 3, 0)
 	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 	if not hrp then return false, "no character" end
 
 	if matchLive() then return false, "matched" end
 
-	pcall(function()
-		hrp.CFrame = CFrame.new(spot)
-	end)
+	pcall(function() hrp.CFrame = CFrame.new(spot) end)
 
 	for _ = 1, 5 do
 		task.wait(0.15)
 		if matchLive() then return false, "matched" end
 		hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 		if not hrp then return false, "died" end
-		if (flatPos(hrp.Position) - pd.cl.flatPos).Magnitude <= ARRIVE_DIST then
+		if (flatPos(hrp.Position) - flatPos(pad.Position)).Magnitude <= ARRIVE_DIST then
 			return true, "arrived"
 		end
 		pcall(function() hrp.CFrame = CFrame.new(spot) end)
 	end
 
-	return (flatPos(hrp.Position) - pd.cl.flatPos).Magnitude <= ARRIVE_DIST + 2, "arrived"
+	return (flatPos(hrp.Position) - flatPos(pad.Position)).Magnitude <= ARRIVE_DIST + 2, "arrived"
 end
 
 local function finishWalk()
@@ -1609,7 +1536,6 @@ local function finishWalk()
 	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 	if hum and hrp then
 		pcall(function() hum:MoveTo(hrp.Position) end)
-		hum.WalkSpeed = speedOn and walkSpeed or 16
 	end
 end
 
@@ -1628,22 +1554,19 @@ local function runOnce()
 
 	if target.selfOn then
 		queueWaiting = true
-		finishWalk()
 		return
 	end
 
-	if queueWalking and queueAnchorKey == target.cl.key then return end
-
 	queueWalking = true
-	queueAnchorKey = target.cl.key
-	local arrived = walkTo(target)
+	queueAnchorKey = target.key
+	local arrived = teleportTo(target)
 	finishWalk()
 
 	if not queueOn then
 		setQueueStatus("Stopped")
 	elseif arrived then
 		queueWaiting = true
-		setQueueStatus("On pad — waiting for match")
+		setQueueStatus("On " .. queueSide .. " pad — waiting for match")
 	else
 		setQueueStatus("Retrying…")
 	end
@@ -1660,18 +1583,6 @@ local function hopForQueue()
 	end)
 end
 
-local function clearPadMarks()
-	for _, m in pairs(padMarks) do
-		pcall(function() m:Destroy() end)
-	end
-	padMarks = {}
-end
-
-local function markPads()
-	-- pads markers disabled with teleport queue; keep function for compatibility
-	if next(padMarks) then clearPadMarks() end
-end
-
 task.spawn(function()
 	local busyUntil = 0
 	while ALIVE do
@@ -1679,19 +1590,16 @@ task.spawn(function()
 		if not queueOn then
 			queueWaiting = false
 			if queueWalking then finishWalk() end
-			markPads()
 		elseif matchLive() then
 			queueWaiting = false
 			if queueWalking then finishWalk() end
 			setQueueStatus("In match — standing by")
-			markPads()
 		elseif not queueWalking and not queueHopping and os.clock() >= busyUntil then
 			local ok, err = pcall(runOnce)
 			if not ok then
 				setQueueStatus("Error: " .. tostring(err))
 				busyUntil = os.clock() + 0.2
 			end
-			markPads()
 		end
 	end
 end)
@@ -1720,7 +1628,113 @@ task.spawn(function()
 	end
 end)
 
--- ===================== TABS =====================
+-- AUTO QUEUE TAB
+reg("queueOn", function(v)
+	queueOn = v
+	if v then
+		task.spawn(function() pcall(runOnce) end)
+	else
+		queueWalking = false
+		queueWaiting = false
+		queueAnchorKey = nil
+		setQueueStatus("Idle")
+		setHopText(nil)
+	end
+end, nil, true)
+
+reg("queueSide", function(v)
+	queueSide = v
+	queueAnchorKey = nil
+	task.spawn(function() pcall(runOnce) end)
+end, nil, "Left")
+
+reg("leftMode", function(v)
+	leftMode = v
+	queueSide = "Left"   -- latest choice wins
+	queueAnchorKey = nil
+	task.spawn(function() pcall(runOnce) end)
+end, nil, "1v1")
+
+reg("rightMode", function(v)
+	rightMode = v
+	queueSide = "Right"  -- latest choice wins
+	queueAnchorKey = nil
+	task.spawn(function() pcall(runOnce) end)
+end, nil, "1v1")
+
+reg("queueAutoHop", function(v)
+	queueAutoHop = v
+	if not v then setHopText(nil) end
+end, nil, true)
+
+reg("queueHopTimeout", function(v) queueHopTimeout = math.clamp(tonumber(v) or 20, 1, 100) end, nil, 20)
+
+local queueTab = Window:Tab({ Title = "Auto Queue", Icon = "users" })
+
+queueTab:Section({ Title = "Auto Queue" })
+
+local elQueueOn = queueTab:Toggle({
+	Title = "Enable Auto Queue",
+	Value = true,
+	Callback = function(v) setCfg("queueOn", v) end,
+})
+CFG.queueOn.el = elQueueOn
+
+queueTab:Section({ Title = "Ring Selection" })
+
+local elLeftMode = queueTab:Dropdown({
+	Title = "Left Side Ring Mode",
+	Value = "1v1",
+	Values = { "Auto", "1v1", "2v2", "3v3", "4v4" },
+	Callback = function(v) setCfg("leftMode", v) end,
+})
+CFG.leftMode.el = elLeftMode
+
+local elRightMode = queueTab:Dropdown({
+	Title = "Right Side Ring Mode",
+	Value = "1v1",
+	Values = { "Auto", "1v1", "2v2", "3v3", "4v4" },
+	Callback = function(v) setCfg("rightMode", v) end,
+})
+CFG.rightMode.el = elRightMode
+
+queueTab:Section({ Title = "Server Hop" })
+
+local elQueueHop = queueTab:Toggle({
+	Title = "Hop If Match Never Starts",
+	Value = true,
+	Callback = function(v) setCfg("queueAutoHop", v) end,
+})
+CFG.queueAutoHop.el = elQueueHop
+
+local elQueueHopTime = queueTab:Slider({
+	Title = "Hop After (seconds)",
+	Value = { Min = 1, Max = 100, Default = 20, Increment = 1 },
+	Callback = function(v) setCfg("queueHopTimeout", math.clamp(tonumber(v) or 20, 1, 100)) end,
+})
+CFG.queueHopTimeout.el = elQueueHopTime
+
+queuePara = queueTab:Paragraph({
+	Title = "Status",
+	Desc = "Idle",
+})
+
+hopPara = queueTab:Paragraph({
+	Title = "Hop timer",
+	Desc = "—",
+})
+
+queueTab:Paragraph({
+	Title = "How it works",
+	Desc = "Pick a Left Side ring mode or a Right Side ring mode — the latest choice is the one used (choosing Left then Right queues Right, choosing Right then Left queues Left). Enable Auto Queue and it teleports instantly to the chosen side's pad. It never stops on occupied pads: it prefers pads with waiting players but teleports regardless, and if a pad fills it switches to the other pad on the same side.",
+})
+
+queueTab:Paragraph({
+	Title = "Note",
+	Desc = "If Status says 'Not detected', the ring for that side/mode doesn't exist in this server right now (someone is already in it or it's a different layout). It keeps retrying every 0.1s, so it will find the pad as soon as the ring frees up.",
+})
+
+-- ===================== OTHER TABS =====================
 local mainTab = Window:Tab({ Title = "Kill All", Icon = "skull" })
 
 mainTab:Section({ Title = "Auto Kill" })
@@ -2298,110 +2312,6 @@ espTab:Paragraph({
 	Desc = "ESP is fully client-side. Team Check hides teammates, Match Check activates ESP automatically when a match starts.",
 })
 
--- AUTO QUEUE TAB
-reg("queueOn", function(v)
-	queueOn = v
-	if v then
-		task.spawn(function() pcall(runOnce) end)
-	else
-		queueWalking = false
-		queueWaiting = false
-		queueAnchorKey = nil
-		setQueueStatus("Idle")
-		setHopText(nil)
-	end
-end, nil, true)
-
-reg("queueMode", function(v)
-	queueMode = v
-	queueAnchorKey = nil
-	task.spawn(function() pcall(runOnce) end)
-end, nil, "2v2")
-
-reg("queueAutoHop", function(v)
-	queueAutoHop = v
-	if not v then setHopText(nil) end
-end, nil, true)
-
-reg("queueHopTimeout", function(v) queueHopTimeout = math.clamp(tonumber(v) or 20, 1, 100) end, nil, 20)
-
-local queueTab = Window:Tab({ Title = "Auto Queue", Icon = "users" })
-
-queueTab:Section({ Title = "Auto Queue" })
-
-local elQueueOn = queueTab:Toggle({
-	Title = "Enable Auto Queue",
-	Value = true,
-	Callback = function(v) setCfg("queueOn", v) end,
-})
-CFG.queueOn.el = elQueueOn
-
-queueTab:Button({
-	Title = "Go Now (single run)",
-	Callback = function()
-		task.spawn(function() pcall(runOnce) end)
-	end,
-})
-
-queueTab:Button({
-	Title = "Stop",
-	Callback = function()
-		queueWalking = false
-		queueWaiting = false
-		queueAnchorKey = nil
-		local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
-		local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-		if hum and hrp then pcall(function() hum:MoveTo(hrp.Position) end) end
-		setQueueStatus("Stopped")
-	end,
-})
-
-queueTab:Section({ Title = "Options" })
-
-local elQueueMode = queueTab:Dropdown({
-	Title = "Ring Mode",
-	Value = "2v2",
-	Values = { "Auto", "1v1", "2v2", "3v3", "4v4" },
-	Callback = function(v) setCfg("queueMode", v) end,
-})
-CFG.queueMode.el = elQueueMode
-
-queueTab:Section({ Title = "Server Hop" })
-
-local elQueueHop = queueTab:Toggle({
-	Title = "Hop If Match Never Starts",
-	Value = true,
-	Callback = function(v) setCfg("queueAutoHop", v) end,
-})
-CFG.queueAutoHop.el = elQueueHop
-
-local elQueueHopTime = queueTab:Slider({
-	Title = "Hop After (seconds)",
-	Value = { Min = 1, Max = 100, Default = 20, Increment = 1 },
-	Callback = function(v) setCfg("queueHopTimeout", math.clamp(tonumber(v) or 20, 1, 100)) end,
-})
-CFG.queueHopTimeout.el = elQueueHopTime
-
-queueTab:Paragraph({
-	Title = "Note",
-	Desc = "Hops only go to servers with 35+ players, so it never lands somewhere dead.",
-})
-
-queuePara = queueTab:Paragraph({
-	Title = "Status",
-	Desc = "Idle",
-})
-
-hopPara = queueTab:Paragraph({
-	Title = "Hop timer",
-	Desc = "—",
-})
-
-queueTab:Paragraph({
-	Title = "How it works",
-	Desc = "Teleports instantly to the selected ring mode's pad. Occupied pads are allowed and preferred (players waiting there = faster match). If your pad fills it switches to the other pad of that ring.",
-})
-
 local miscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })
 
 miscTab:Section({ Title = "Auto Booster" })
@@ -2955,7 +2865,6 @@ getgenv().Knxy_Unload = function()
 	end
 	CONNS = {}
 
-	pcall(clearPadMarks)
 	pcall(clearAllEsp)
 	pcall(function() espGui:Destroy() end)
 	pcall(restoreNoclip)
